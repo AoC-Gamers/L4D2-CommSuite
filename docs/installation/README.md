@@ -88,8 +88,7 @@ Carga:
 
 Si vas a usar auditoria SQL de joins:
 
-1. importa:
-   - `addons/sourcemod/configs/sql-init-commsuite/mysql/l4d2_chatlog_joins.sql`
+1. instala el directorio `addons/sourcemod/configs/sql-init-commsuite/` del ZIP. Al conectar, ChatLog ejecuta `<driver>/l4d2_chatlog_joins.sql` para crear su tabla e índices. Incluye scripts para `mysql` (también MariaDB), `pgsql` y `sqlite`. El usuario de la conexión necesita permiso para inicializar el esquema.
 2. configura en `databases.cfg` la entrada que usara `l4d2_chatlog_sql_config`
 3. activa:
    - `l4d2_chatlog_sql_enabled 1`

@@ -136,7 +136,7 @@ Dependencias:
 Rol:
 
 - escribe auditoria de chat y lifecycle a archivo
-- puede escribir joins a MySQL y exponer consultas admin
+- puede escribir joins a MySQL, PostgreSQL o SQLite y exponer consultas admin
 
 Comandos:
 
@@ -169,7 +169,7 @@ Dependencias:
 
 - requiere `l4d2_commcore`
 - usa `geoip.ext` para pais/IP
-- usa MySQL solo si `l4d2_chatlog_sql_enabled = 1`
+- usa MySQL, PostgreSQL o SQLite cuando `l4d2_chatlog_sql_enabled = 1`
 
 ## Recarga de dependencias
 
