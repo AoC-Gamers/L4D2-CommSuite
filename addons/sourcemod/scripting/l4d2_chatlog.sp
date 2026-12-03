@@ -45,6 +45,8 @@ ConVar g_cvLogMode = null;
 bool g_bLateLoad = false;
 bool g_bCoreLibrary = false;
 bool g_bMapBannerPending = true;
+int g_iDbGeneration;
+bool g_bSqlite;
 bool g_bDbReady = false;
 bool g_bDbConnecting = false;
 bool g_bJoinHandled[MAXPLAYERS + 1];
@@ -118,7 +120,7 @@ public void OnPluginStart()
 	g_cvDetail = CreateConVar("l4d2_chatlog_detail", "1", "Include extended identity details in lifecycle and join records.", FCVAR_NONE, true, 0.0, true, 1.0);
 	g_cvJoinAudit = CreateConVar("l4d2_chatlog_join_audit", "1", "Write join records to logs/chats/join.log.", FCVAR_NONE, true, 0.0, true, 1.0);
 	g_cvFileNameFormat = CreateConVar("l4d2_chatlog_filename_format", "%Y%m%d", "Date format used for logs/chats/chat_<date>.log.", FCVAR_NONE);
-	g_cvSqlEnabled = CreateConVar("l4d2_chatlog_sql_enabled", "0", "Enable async MySQL join audit logging.", FCVAR_NONE, true, 0.0, true, 1.0);
+	g_cvSqlEnabled = CreateConVar("l4d2_chatlog_sql_enabled", "0", "Enable async SQL join audit logging.", FCVAR_NONE, true, 0.0, true, 1.0);
 	g_cvSqlConfig = CreateConVar("l4d2_chatlog_sql_config", "default", "Databases.cfg entry used for join audit queries.", FCVAR_NONE);
 	g_cvSqlServerId = CreateConVar("l4d2_chatlog_sql_server_id", "", "Logical server identifier stored with join audit rows.", FCVAR_NONE);
 	g_cvSqlDefaultHistoryLimit = CreateConVar("l4d2_chatlog_sql_default_history_limit", "25", "Default result limit for join history queries.", FCVAR_NONE, true, 1.0, true, 200.0);
@@ -466,6 +468,7 @@ void GetOptionalServerFilter(int args, int argIndex, char[] buffer, int maxlen)
 
 void CloseDatabase()
 {
+	g_iDbGeneration++;
 	g_bDbReady = false;
 	g_bDbConnecting = false;
 
@@ -516,11 +519,16 @@ void RefreshSqlConnection(bool force)
 	strcopy(g_sDbConfig, sizeof(g_sDbConfig), configName);
 	g_bDbConnecting = true;
 	LogFormatted(Debug_SQL, "sql", "Starting SQL connection. config=%s", configName);
-	Database.Connect(OnDatabaseConnected, configName);
+	Database.Connect(OnDatabaseConnected, configName, g_iDbGeneration);
 }
 
-public void OnDatabaseConnected(Database db, const char[] error, any data)
+public void OnDatabaseConnected(Database db, const char[] error, any generation)
 {
+	if (generation != g_iDbGeneration)
+	{
+		delete db;
+		return;
+	}
 	g_bDbConnecting = false;
 
 	if (db == null)
@@ -557,7 +565,8 @@ public void OnDatabaseConnected(Database db, const char[] error, any data)
 	driver.GetIdentifier(driverName, sizeof(driverName));
 	LogFormatted(Debug_SQL, "sql", "Database driver detected: %s", driverName);
 
-	if (!StrEqual(driverName, "mysql", false))
+	g_bSqlite = StrEqual(driverName, "sqlite");
+	if (!g_bSqlite && !StrEqual(driverName, "mysql", false) && !StrEqual(driverName, "pgsql", false))
 	{
 		LogFormatted(Debug_SQL, "sql", "Unsupported SQL driver for chatlog join audit: %s", driverName);
 		L4D2CS_NormalLogToFileEx(g_cvLogMode, L4D2_CHATLOG_NORMAL_LOG_FILE, L4D2_COMMSUITE_CHATLOG_LOG_PREFIX, "database", "config=%s action=driver_unsupported driver=%s", g_sDbConfig, driverName);
@@ -565,48 +574,85 @@ public void OnDatabaseConnected(Database db, const char[] error, any data)
 		return;
 	}
 
-	g_db.SetCharset("utf8");
-
-	char query[256];
-	int iLen = 0;
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "SHOW TABLES LIKE '%s';", L4D2_CHATLOG_SQL_TABLE);
-	LogFormatted(Debug_SQL, "sql", "Queueing schema validation query: %s", query);
-	g_db.Query(OnSchemaValidated, query);
+	if (!g_bSqlite)
+		g_db.SetCharset(StrEqual(driverName, "pgsql") ? "UTF8" : "utf8");
+	Transaction txn = ReadSchema(driverName);
+	if (txn != null)
+	{
+		txn.AddQuery("SELECT joined_at, server_id, player_name, steamid64, accountid, ip_address, country FROM " ... L4D2_CHATLOG_SQL_TABLE ... " LIMIT 0");
+		g_db.Execute(txn, OnSchemaReady, OnSchemaFailed, generation);
+	}
 }
 
-public void OnSchemaValidated(Database db, DBResultSet results, const char[] error, any data)
+Transaction ReadSchema(const char[] driver)
 {
-	if (db == null)
+	char path[PLATFORM_MAX_PATH];
+	BuildPath(Path_SM, path, sizeof(path), "configs/sql-init-commsuite/%s/l4d2_chatlog_joins.sql", driver);
+	File file = OpenFile(path, "r");
+	if (file == null)
 	{
-		LogFormatted(Debug_SQL, "sql", "Schema validation returned a null database handle.");
+		LogError("Cannot open SQL schema: %s", path);
+		return null;
+	}
+
+	// Packaged scripts terminate each statement with a semicolon at end of line.
+	Transaction txn = new Transaction();
+	char line[512], statement[4096];
+	int count;
+	bool oversized;
+	while (file.ReadLine(line, sizeof(line)))
+	{
+		if (strlen(line) == sizeof(line) - 1)
+		{
+			oversized = true;
+			break;
+		}
+		TrimString(line);
+		int length = strlen(line);
+		if (!length || strncmp(line, "--", 2) == 0)
+			continue;
+		if (strlen(statement) + length + 2 > sizeof(statement))
+		{
+			oversized = true;
+			break;
+		}
+		StrCat(statement, sizeof(statement), line);
+		if (line[length - 1] != ';')
+		{
+			StrCat(statement, sizeof(statement), " ");
+			continue;
+		}
+		txn.AddQuery(statement);
+		statement[0] = '\0';
+		count++;
+	}
+	bool complete = !oversized && file.EndOfFile() && !statement[0] && count > 0;
+	delete file;
+	if (!complete)
+	{
+		LogError("Incomplete or oversized SQL schema: %s", path);
+		delete txn;
+	}
+	return txn;
+}
+
+public void OnSchemaReady(Database db, any generation, int numQueries, DBResultSet[] results, any[] queryData)
+{
+	if (generation != g_iDbGeneration)
 		return;
-	}
+	g_bDbReady = true;
+	QueueConnectedJoinInserts();
+}
 
-	if (error[0] != '\0')
-	{
-		g_bDbReady = false;
-		L4D2CS_NormalLogToFileEx(g_cvLogMode, L4D2_CHATLOG_NORMAL_LOG_FILE, L4D2_COMMSUITE_CHATLOG_LOG_PREFIX, "database", "config=%s action=schema_failed error=%s", g_sDbConfig, error);
-		LogFormatted(Debug_SQL, "sql", "Schema validation failed. error=%s", error);
-		delete results;
-		return;
-	}
+public void OnSchemaFailed(Database db, any generation, int numQueries, const char[] error, int failIndex, any[] queryData)
+{
+	if (generation == g_iDbGeneration)
+		LogError("ChatLog SQL schema statement %d failed: %s", failIndex + 1, error);
+}
 
-	if (results == null)
-	{
-		g_bDbReady = false;
-		L4D2CS_NormalLogToFileEx(g_cvLogMode, L4D2_CHATLOG_NORMAL_LOG_FILE, L4D2_COMMSUITE_CHATLOG_LOG_PREFIX, "database", "config=%s action=schema_failed error=null_result", g_sDbConfig);
-		LogFormatted(Debug_SQL, "sql", "Schema validation failed with null result and no error text.");
-		return;
-	}
-
-	g_bDbReady = results.FetchRow();
-	delete results;
-	LogFormatted(Debug_SQL, "sql", "Schema validation completed. config=%s ready=%d", g_sDbConfig, g_bDbReady);
-
-	if (g_bDbReady)
-	{
-		QueueConnectedJoinInserts();
-	}
+void FormatHistoryCutoff(char[] buffer, int size, int days)
+{
+	FormatEx(buffer, size, g_bSqlite ? "datetime('now', '-%d days')" : "CURRENT_TIMESTAMP - INTERVAL '%d' DAY", days);
 }
 
 void GetSqlServerId(char[] buffer, int maxlen)
@@ -644,40 +690,35 @@ void QueueJoinInsert(int client)
 	char steam64[32];
 	char ipAddress[32];
 	char country[64];
-	char safeServerId[129];
-	char safePlayerName[257];
-	char safeSteam64[65];
-	char safeIpAddress[65];
-	char safeCountry[129];
+
+
+
+
+
 	char query[1024];
 
 	int accountId = GetSteamAccountID(client);
 	GetSqlServerId(serverId, sizeof(serverId));
 	GetClientName(client, playerName, sizeof(playerName));
 	GetIdentityFields(client, steam2, sizeof(steam2), steam64, sizeof(steam64), ipAddress, sizeof(ipAddress), country, sizeof(country));
-	g_db.Escape(serverId, safeServerId, sizeof(safeServerId));
-	g_db.Escape(playerName, safePlayerName, sizeof(safePlayerName));
-	g_db.Escape(steam64, safeSteam64, sizeof(safeSteam64));
-	g_db.Escape(ipAddress, safeIpAddress, sizeof(safeIpAddress));
-	g_db.Escape(country, safeCountry, sizeof(safeCountry));
 
 	int iLen = 0;
 	iLen += g_db.Format(
 		query[iLen],
 		sizeof(query) - iLen,
-		"INSERT INTO `%s` (`joined_at`, `server_id`, `player_name`, `steamid64`, `accountid`, `ip_address`, `country`) VALUES (NOW(), ",
+		"INSERT INTO %s (joined_at, server_id, player_name, steamid64, accountid, ip_address, country) VALUES (CURRENT_TIMESTAMP, ",
 		L4D2_CHATLOG_SQL_TABLE
 	);
 	iLen += g_db.Format(
 		query[iLen],
 		sizeof(query) - iLen,
-		"'%s', '%s', '%s', %d, '%s', '%s');",
-		safeServerId,
-		safePlayerName,
-		safeSteam64,
+		"'%s', '%s', '%s', %u, '%s', '%s');",
+		serverId,
+		playerName,
+		steam64,
 		accountId,
-		safeIpAddress,
-		safeCountry
+		ipAddress,
+		country
 	);
 
 	g_bJoinSqlQueued[client] = true;
@@ -1198,24 +1239,26 @@ public Action Command_JoinSummary(int client, int args)
 	pack.WriteCell(days);
 	pack.WriteString(serverFilter);
 
+	char cutoff[80];
+	FormatHistoryCutoff(cutoff, sizeof(cutoff), days);
 	int iLen = 0;
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "SELECT COUNT(*), COUNT(DISTINCT IF(`ip_address` <> '', `ip_address`, NULL)), COUNT(DISTINCT IF(`server_id` <> '', `server_id`, NULL)), ");
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "DATE_FORMAT(MIN(`joined_at`), '%%Y-%%m-%%d %%H:%%i:%%s'), DATE_FORMAT(MAX(`joined_at`), '%%Y-%%m-%%d %%H:%%i:%%s'), MAX(`player_name`) ");
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "FROM `%s` ", L4D2_CHATLOG_SQL_TABLE);
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "SELECT COUNT(*), COUNT(DISTINCT NULLIF(ip_address, '')), COUNT(DISTINCT NULLIF(server_id, '')), ");
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "MIN(joined_at), MAX(joined_at), MAX(player_name) ");
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "FROM %s ", L4D2_CHATLOG_SQL_TABLE);
 
 	if (useAccountId)
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "WHERE `accountid` = %d ", accountId);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "WHERE accountid = %u ", accountId);
 	}
 	else
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "WHERE `steamid64` = '%s' ", steam64);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "WHERE steamid64 = '%s' ", steam64);
 	}
 
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND `joined_at` >= DATE_SUB(NOW(), INTERVAL %d DAY) ", days);
+	iLen += FormatEx(query[iLen], sizeof(query) - iLen, "AND joined_at >= %s ", cutoff);
 	if (serverFilter[0] != '\0')
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND `server_id` = '%s' ", serverFilter);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND server_id = '%s' ", serverFilter);
 	}
 	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, ";");
 
@@ -1275,24 +1318,24 @@ public Action Command_JoinHistory(int client, int args)
 	pack.WriteString(serverFilter);
 
 	int iLen = 0;
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "SELECT DATE_FORMAT(`joined_at`, '%%Y-%%m-%%d %%H:%%i:%%s'), `server_id`, `player_name`, `steamid64`, `accountid`, `ip_address`, `country` ");
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "FROM `%s` ", L4D2_CHATLOG_SQL_TABLE);
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "SELECT joined_at, server_id, player_name, steamid64, accountid, ip_address, country ");
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "FROM %s ", L4D2_CHATLOG_SQL_TABLE);
 
 	if (useAccountId)
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "WHERE `accountid` = %d ", accountId);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "WHERE accountid = %u ", accountId);
 	}
 	else
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "WHERE `steamid64` = '%s' ", steam64);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "WHERE steamid64 = '%s' ", steam64);
 	}
 
 	if (serverFilter[0] != '\0')
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND `server_id` = '%s' ", serverFilter);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND server_id = '%s' ", serverFilter);
 	}
 
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "ORDER BY `joined_at` DESC LIMIT %d;", limit);
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "ORDER BY joined_at DESC LIMIT %d;", limit);
 
 	LogFormatted(Debug_SQL, "sql", "Queueing history query. label=%s limit=%d server=%s", label, limit, serverFilter[0] != '\0' ? serverFilter : "all");
 	g_db.Query(OnJoinHistoryQuery, query, pack);
@@ -1372,48 +1415,50 @@ public Action Command_JoinRelated(int client, int args)
 	pack.WriteCell(limit);
 	pack.WriteString(serverFilter);
 
+	char cutoff[80];
+	FormatHistoryCutoff(cutoff, sizeof(cutoff), days);
 	int iLen = 0;
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "SELECT `related`.`ip_address`, `related`.`accountid`, `related`.`steamid64`, MAX(`related`.`player_name`), COUNT(*), ");
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "DATE_FORMAT(MIN(`related`.`joined_at`), '%%Y-%%m-%%d %%H:%%i:%%s'), DATE_FORMAT(MAX(`related`.`joined_at`), '%%Y-%%m-%%d %%H:%%i:%%s') ");
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "FROM `%s` `related` ", L4D2_CHATLOG_SQL_TABLE);
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "JOIN (SELECT DISTINCT `ip_address` FROM `%s` ", L4D2_CHATLOG_SQL_TABLE);
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "WHERE `joined_at` >= DATE_SUB(NOW(), INTERVAL %d DAY) AND `ip_address` <> '' ", days);
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "SELECT related.ip_address, related.accountid, related.steamid64, MAX(related.player_name), COUNT(*), ");
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "MIN(related.joined_at), MAX(related.joined_at) ");
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "FROM %s related ", L4D2_CHATLOG_SQL_TABLE);
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "JOIN (SELECT DISTINCT ip_address FROM %s ", L4D2_CHATLOG_SQL_TABLE);
+	iLen += FormatEx(query[iLen], sizeof(query) - iLen, "WHERE joined_at >= %s AND ip_address <> '' ", cutoff);
 
 	if (useAccountId)
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND `accountid` = %d ", accountId);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND accountid = %u ", accountId);
 	}
 	else
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND `steamid64` = '%s' ", steam64);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND steamid64 = '%s' ", steam64);
 	}
 
 	if (serverFilter[0] != '\0')
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND `server_id` = '%s' ", serverFilter);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND server_id = '%s' ", serverFilter);
 	}
 
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, ") `target_ips` ");
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "ON `target_ips`.`ip_address` = `related`.`ip_address` ");
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "WHERE `related`.`joined_at` >= DATE_SUB(NOW(), INTERVAL %d DAY) ", days);
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, ") target_ips ");
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "ON target_ips.ip_address = related.ip_address ");
+	iLen += FormatEx(query[iLen], sizeof(query) - iLen, "WHERE related.joined_at >= %s ", cutoff);
 
 	if (useAccountId)
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND `related`.`accountid` <> %d ", accountId);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND related.accountid <> %u ", accountId);
 	}
 	else
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND `related`.`steamid64` <> '%s' ", steam64);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND related.steamid64 <> '%s' ", steam64);
 	}
 
 	if (serverFilter[0] != '\0')
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND `related`.`server_id` = '%s' ", serverFilter);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND related.server_id = '%s' ", serverFilter);
 	}
 
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "GROUP BY `related`.`ip_address`, `related`.`accountid`, `related`.`steamid64` ");
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "GROUP BY related.ip_address, related.accountid, related.steamid64 ");
 	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "HAVING COUNT(*) >= %d ", minShared);
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "ORDER BY COUNT(*) DESC, MAX(`related`.`joined_at`) DESC LIMIT %d;", limit);
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "ORDER BY COUNT(*) DESC, MAX(related.joined_at) DESC LIMIT %d;", limit);
 
 	LogFormatted(Debug_SQL, "sql", "Queueing related query. label=%s days=%d min=%d limit=%d server=%s", label, days, minShared, limit, serverFilter[0] != '\0' ? serverFilter : "all");
 	g_db.Query(OnJoinRelatedQuery, query, pack);
@@ -1482,19 +1527,21 @@ public Action Command_JoinIp(int client, int args)
 	pack.WriteCell(limit);
 	pack.WriteString(serverFilter);
 
+	char cutoff[80];
+	FormatHistoryCutoff(cutoff, sizeof(cutoff), days);
 	int iLen = 0;
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "SELECT `accountid`, `steamid64`, MAX(`player_name`), COUNT(*), DATE_FORMAT(MIN(`joined_at`), '%%Y-%%m-%%d %%H:%%i:%%s'), DATE_FORMAT(MAX(`joined_at`), '%%Y-%%m-%%d %%H:%%i:%%s'), MAX(`country`) ");
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "FROM `%s` ", L4D2_CHATLOG_SQL_TABLE);
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "WHERE `ip_address` = '%s' ", ipAddress);
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND `joined_at` >= DATE_SUB(NOW(), INTERVAL %d DAY) ", days);
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "SELECT accountid, steamid64, MAX(player_name), COUNT(*), MIN(joined_at), MAX(joined_at), MAX(country) ");
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "FROM %s ", L4D2_CHATLOG_SQL_TABLE);
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "WHERE ip_address = '%s' ", ipAddress);
+	iLen += FormatEx(query[iLen], sizeof(query) - iLen, "AND joined_at >= %s ", cutoff);
 
 	if (serverFilter[0] != '\0')
 	{
-		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND `server_id` = '%s' ", serverFilter);
+		iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "AND server_id = '%s' ", serverFilter);
 	}
 
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "GROUP BY `accountid`, `steamid64` ");
-	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "ORDER BY COUNT(*) DESC, MAX(`joined_at`) DESC LIMIT %d;", limit);
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "GROUP BY accountid, steamid64 ");
+	iLen += g_db.Format(query[iLen], sizeof(query) - iLen, "ORDER BY COUNT(*) DESC, MAX(joined_at) DESC LIMIT %d;", limit);
 
 	LogFormatted(Debug_SQL, "sql", "Queueing IP query. ip=%s days=%d limit=%d server=%s", ipAddress, days, limit, serverFilter[0] != '\0' ? serverFilter : "all");
 	g_db.Query(OnJoinIpQuery, query, pack);

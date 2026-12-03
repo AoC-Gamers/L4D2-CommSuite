@@ -4,6 +4,10 @@
 
 ### Añadido
 
+- ChatLog inicializa la auditoría desde el script SQL del driver y admite SQLite para registro y consultas.
+
+- ChatLog admite PostgreSQL para registrar joins y consultar resúmenes, historial, cuentas relacionadas e IP.
+
 - El código propio de lechuga se ofrece bajo GPL-3.0-only. El ZIP incluye el texto de la licencia y los avisos de terceros.
 
 ### Desarrollo
